@@ -1,0 +1,732 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESP32Servo.h>
+#include <Preferences.h>
+#include <WebSocketsServer.h>
+
+// Hardware Pin Definitions
+const int PIN_S1 = 13;
+const int PIN_S2 = 12;
+const int PIN_S3 = 14;
+
+// System Types & Structural Models
+struct Position {
+  int a;
+  int b;
+  int c;
+};
+
+enum SystemState {
+  STATE_STOPPED = 0,
+  STATE_HOMING = 1,
+  STATE_PLAYING = 2
+};
+
+// Global Entities & Controllers 
+Servo servo1, servo2, servo3;
+WebServer server(80);
+WebSocketsServer ws(81);
+Preferences prefs;
+
+// Access Point Credentials
+const char* ssid = "Yourssid";
+const char* password = "Yourpassword";
+
+// Runtime State Management Vars
+int s1 = 90, s2 = 90, s3 = 90; // Current real-time angles
+int target1 = 90, target2 = 90, target3 = 90; // Target destination angles
+int home1 = 90, home2 = 90, home3 = 90; // Saved Home configurations
+
+Position positions[100]; // Sequencer keyframe memory array
+int posCount = 0; // Tracks quantity of saved positions
+SystemState currentState = STATE_STOPPED; // Asynchronous machine driver variable
+
+int currentPlayIndex = 0; // Active playlist execution index
+unsigned long lastStepTime = 0; // Holds time metrics for step calculations
+unsigned long stepInterval = 20; // Velocity configuration (ms per single degree step)
+unsigned long lastHoldTime = 0; // Hold timing controller between frames
+const unsigned long holdDuration = 600; // Positional settling delay (ms)
+bool isHolding = false; // State flag for inter-position delay
+bool loopPlayback = false; // Toggle state for infinite loops
+
+// --- Forward Declarations for Broadcast Sync ---
+void broadcastTelemetry();
+void broadcastConfig();
+
+// Core Web Interface Core (HTML5 / Modern Dark Custom CSS / ES6 UI Engine)
+const char webpage[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Industrial Automation - Robotic Arm</title>
+  <style>
+    :root {
+      --bg-main: #0a0c10;
+      --bg-card: #141822;
+      --bg-track: #1f2637;
+      --accent: #00e5ff;
+      --accent-hover: #00b3cc;
+      --text: #f0f3f6;
+      --text-muted: #7889a0;
+      --danger: #ff3366;
+      --success: #00e676;
+      --warning: #ffb300;
+    }
+    body {
+      background-color: var(--bg-main);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0;
+      padding: 15px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .wrapper { width: 100%; max-width: 950px; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 15px 0;
+      border-bottom: 1px solid #1f2637;
+      margin-bottom: 20px;
+    }
+    h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: 0.5px; color: #fff; }
+    h1 span { color: var(--accent); }
+    
+    .badge {
+      padding: 6px 14px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      box-shadow: 0 0 10px rgba(0,0,0,0.5);
+    }
+    .st-offline { background: var(--danger); }
+    .st-stopped { background: var(--text-muted); color: #000; }
+    .st-playing { background: var(--success); color: #000; animation: pulse 1.5s infinite; }
+    .st-homing { background: var(--warning); color: #000; }
+    
+    @keyframes pulse {
+      0% { opacity: 0.7; }
+      50% { opacity: 1; }
+      100% { opacity: 0.7; }
+    }
+
+    .panel-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 20px;
+    }
+    @media(min-width: 768px) {
+      .panel-grid { grid-template-columns: 1.2fr 0.8fr; }
+    }
+    
+    .card {
+      background-color: var(--bg-card);
+      border-radius: 8px;
+      padding: 20px;
+      border: 1px solid #1f2637;
+    }
+    .card h2 { margin-top: 0; font-size: 16px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 20px; }
+    
+    .ctrl-group { margin-bottom: 22px; }
+    .ctrl-meta { display: flex; justify-content: space-between; margin-bottom: 6px; font-size: 14px; font-weight: 500; }
+    .val-label { color: var(--accent); font-family: monospace; font-size: 15px; }
+    
+    input[type=range] {
+      -webkit-appearance: none;
+      width: 100%;
+      background: var(--bg-track);
+      height: 6px;
+      border-radius: 3px;
+      outline: none;
+    }
+    input[type=range]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--accent);
+      cursor: pointer;
+      box-shadow: 0 0 8px rgba(0,229,255,0.4);
+      transition: background 0.15s;
+    }
+    input[type=range]::-webkit-slider-thumb:hover { background: #fff; }
+    input[type=range]:disabled::-webkit-slider-thumb { background: var(--text-muted); cursor: not-allowed; box-shadow: none; }
+    
+    .action-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 20px; }
+    .action-grid-sec { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    
+    button {
+      background: #222a3d;
+      color: var(--text);
+      border: none;
+      padding: 12px 8px;
+      border-radius: 4px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    button:hover { background: #2d374f; }
+    button.btn-accent { background: var(--accent); color: var(--bg-main); }
+    button.btn-accent:hover { background: var(--accent-hover); }
+    button.btn-danger { background: var(--danger); color: #fff; }
+    button.btn-danger:hover { background: #e02453; }
+    button.btn-success { background: var(--success); color: var(--bg-main); }
+    button.btn-success:hover { background: #00cc66; }
+    
+    .config-flex { display: flex; align-items: center; justify-content: space-between; margin-top: 15px; padding-top: 15px; border-top: 1px solid #1f2637; }
+    .chk-container { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+    
+    .queue-manager { max-height: 365px; overflow-y: auto; padding-right: 4px; }
+    .queue-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: #1b2130;
+      padding: 10px 12px;
+      border-radius: 4px;
+      margin-bottom: 8px;
+      border-left: 3px solid #313d59;
+      font-size: 13px;
+    }
+    .queue-item.active-frame { border-left-color: var(--success); background: #132a24; }
+    .item-meta { font-family: monospace; }
+    .item-actions { display: flex; gap: 4px; }
+    .item-actions button { padding: 4px 8px; font-size: 11px; }
+
+    .kb-hint { font-size: 12px; color: var(--text-muted); text-align: center; margin-top: -10px; margin-bottom: 15px; background: #11151d; padding: 8px; border-radius: 4px; border: 1px dashed #1f2637; }
+    .kb-hint kbd { background: #1f2637; padding: 2px 5px; border-radius: 3px; font-family: monospace; color: var(--accent); }
+  </style>
+</head>
+<body>
+
+<div class="wrapper">
+  <header>
+    <h1>ROBOTIC ARM <span>ENGINE</span></h1>
+    <div id="status-badge" class="badge st-offline">Disconnected</div>
+  </header>
+
+  <div class="panel-grid">
+    <div>
+      <div class="card" style="margin-bottom: 20px;">
+        <h2>Manual Actuator Overrides</h2>
+        
+        <div class="kb-hint">
+          Keyboard Mode: <kbd>A</kbd>/<kbd>D</kbd> Base &nbsp;&bull;&nbsp; <kbd>W</kbd>/<kbd>S</kbd> Arm &nbsp;&bull;&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> Wrist
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-meta"><span>Joint Axis 1 (Base)</span><span id="s1-val" class="val-label">90°</span></div>
+          <input id="s1" type="range" min="0" max="180" value="90" oninput="sendLive()">
+        </div>
+        <div class="ctrl-group">
+          <div class="ctrl-meta"><span>Joint Axis 2 (Arm)</span><span id="s2-val" class="val-label">90°</span></div>
+          <input id="s2" type="range" min="0" max="180" value="90" oninput="sendLive()">
+        </div>
+        <div class="ctrl-group">
+          <div class="ctrl-meta"><span>Joint Axis 3 (Wrist)</span><span id="s3-val" class="val-label">90°</span></div>
+          <input id="s3" type="range" min="0" max="180" value="90" oninput="sendLive()">
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Mission Executive Controls</h2>
+        <div class="action-grid">
+          <button class="btn-accent" onclick="triggerCmd('GOHOME')">GO HOME</button>
+          <button onclick="triggerCmd('SETHOME')">SET HOME</button>
+          <button onclick="triggerCmd('SAVE')">SAVE POS</button>
+        </div>
+        <div class="action-grid">
+          <button class="btn-success" onclick="triggerCmd('PLAY')">PLAY ROUTINE</button>
+          <button class="btn-danger" onclick="triggerCmd('STOP')">STOP EXEC</button>
+          <button onclick="triggerCmd('CLEAR')">CLEAR ALL</button>
+        </div>
+        
+        <div class="config-flex">
+          <div style="width: 60%;">
+            <div class="ctrl-meta"><span>Speed Scaling</span><span id="speed-val" class="val-label">20ms</span></div>
+            <input id="speed-slider" type="range" min="5" max="80" value="20" onchange="sendSpeed(this.value)">
+          </div>
+          <div class="chk-container">
+            <input type="checkbox" id="loop-check" onchange="sendLoop(this.checked)">
+            <label for="loop-check">Loop Execution</label>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card" style="height: calc(100% - 42px);">
+        <h2>Stored Sequence Registry</h2>
+        <div id="pos-list-container" class="queue-manager">
+          </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  let socket;
+  let activeState = 0;
+
+  function initWebSocket() {
+    socket = new WebSocket("ws://" + window.location.hostname + ":81/");
+    
+    socket.onopen = () => {
+      updateStatusBadge(0);
+      socket.send("SYNC");
+    };
+    
+    socket.onmessage = (event) => {
+      const tokens = event.data.split(':');
+      const standard = tokens[0];
+      
+      if (standard === "TELEMETRY") {
+        activeState = parseInt(tokens[1]);
+        const positions = tokens[2].split(',');
+        const runningIdx = parseInt(tokens[3]);
+        
+        updateStatusBadge(activeState);
+        
+        for (let i = 1; i <= 3; i++) {
+          const rangeInput = document.getElementById("s" + i);
+          const rangeDisplay = document.getElementById("s" + i + "-val");
+          rangeInput.value = positions[i-1];
+          rangeDisplay.innerText = positions[i-1] + "°";
+          rangeInput.disabled = (activeState !== 0);
+        }
+        
+        const items = document.querySelectorAll('.queue-item');
+        items.forEach((item, index) => {
+          if (activeState === 2 && index === runningIdx) {
+            item.classList.add('active-frame');
+          } else {
+            item.classList.remove('active-frame');
+          }
+        });
+      } 
+      else if (standard === "CONFIG") {
+        const loopState = parseInt(tokens[1]);
+        const speedPeriod = parseInt(tokens[2]);
+        const totalItems = parseInt(tokens[3].split('|')[0]);
+        const collection = tokens[3].split('|')[1] || "";
+        
+        document.getElementById("loop-check").checked = (loopState === 1);
+        document.getElementById("speed-slider").value = speedPeriod;
+        document.getElementById("speed-val").innerText = speedPeriod + "ms";
+        
+        rebuildQueueLayout(collection, totalItems);
+      }
+    };
+    
+    socket.onclose = () => {
+      const element = document.getElementById("status-badge");
+      element.className = "badge st-offline";
+      element.innerText = "Disconnected";
+      setTimeout(initWebSocket, 2000);
+    };
+  }
+
+  function updateStatusBadge(state) {
+    const element = document.getElementById("status-badge");
+    if (state === 0) {
+      element.className = "badge st-stopped";
+      element.innerText = "System Ready";
+    } else if (state === 1) {
+      element.className = "badge st-homing";
+      element.innerText = "Homing Drive";
+    } else if (state === 2) {
+      element.className = "badge st-playing";
+      element.innerText = "Routine Running";
+    }
+  }
+
+  function sendLive() {
+    if (activeState !== 0) return;
+    const a = document.getElementById("s1").value;
+    const b = document.getElementById("s2").value;
+    const c = document.getElementById("s3").value;
+    socket.send("L:" + a + "," + b + "," + c);
+  }
+
+  function triggerCmd(command) {
+    socket.send(command);
+  }
+
+  function sendSpeed(value) {
+    socket.send("SPD:" + value);
+  }
+
+  function sendLoop(checked) {
+    socket.send("LOOP:" + (checked ? "1" : "0"));
+  }
+
+  function rebuildQueueLayout(rawString, quantity) {
+    const listArea = document.getElementById("pos-list-container");
+    listArea.innerHTML = "";
+    
+    if (quantity === 0 || !rawString) {
+      listArea.innerHTML = "<p style='color:var(--text-muted); font-size:13px; text-align:center;'>No entries stored.</p>";
+      return;
+    }
+    
+    const individualFrames = rawString.split(';');
+    for (let i = 0; i < individualFrames.length; i++) {
+      if (!individualFrames[i]) continue;
+      const metrics = individualFrames[i].split(',');
+      const row = document.createElement('div');
+      row.className = 'queue-item';
+      row.innerHTML = `
+        <div class="item-meta"><strong>#${i+1}</strong> [${metrics[0]}°, ${metrics[1]}°, ${metrics[2]}°]</div>
+        <div class="item-actions">
+          <button onclick="triggerCmd('MVUP:${i}')">▲</button>
+          <button onclick="triggerCmd('MVDN:${i}')">▼</button>
+          <button class="btn-danger" onclick="triggerCmd('DEL:${i}')">✕</button>
+        </div>
+      `;
+      listArea.appendChild(row);
+    }
+  }
+
+  // Keyboard Event Listener for WASD / QE controls
+  document.addEventListener('keydown', (event) => {
+    // Prevent keyboard inputs if a sequence is playing or moving home
+    if (activeState !== 0) return;
+    
+    const s1 = document.getElementById("s1");
+    const s2 = document.getElementById("s2");
+    const s3 = document.getElementById("s3");
+    
+    let v1 = parseInt(s1.value);
+    let v2 = parseInt(s2.value);
+    let v3 = parseInt(s3.value);
+    
+    const step = 2; // Degrees to move per keypress
+    let inputCaptured = false;
+
+    switch(event.key.toLowerCase()) {
+      case 'a': v1 = Math.max(0, v1 - step); inputCaptured = true; break;
+      case 'd': v1 = Math.min(180, v1 + step); inputCaptured = true; break;
+      case 's': v2 = Math.max(0, v2 - step); inputCaptured = true; break;
+      case 'w': v2 = Math.min(180, v2 + step); inputCaptured = true; break;
+      case 'q': v3 = Math.max(0, v3 - step); inputCaptured = true; break;
+      case 'e': v3 = Math.min(180, v3 + step); inputCaptured = true; break;
+    }
+
+    if (inputCaptured) {
+      s1.value = v1;
+      s2.value = v2;
+      s3.value = v3;
+      
+      document.getElementById("s1-val").innerText = v1 + "°";
+      document.getElementById("s2-val").innerText = v2 + "°";
+      document.getElementById("s3-val").innerText = v3 + "°";
+      
+      sendLive();
+    }
+  });
+
+  window.onload = initWebSocket;
+</script>
+</body>
+</html>
+)rawliteral";
+
+// Persistence Layer Storage Managers
+void loadSettings() {
+  prefs.begin("robotarm", false);
+  
+  home1 = prefs.getInt("h1", 90);
+  home2 = prefs.getInt("h2", 90);
+  home3 = prefs.getInt("h3", 90);
+  
+  posCount = prefs.getInt("count", 0);
+  if (posCount > 0) {
+    prefs.getBytes("positions", positions, sizeof(Position) * posCount);
+  }
+  
+  loopPlayback = prefs.getBool("loop", false);
+  stepInterval = prefs.getInt("speed", 20);
+  
+  prefs.end();
+  
+  // Set initial coordinates to match current home location
+  s1 = target1 = home1;
+  s2 = target2 = home2;
+  s3 = target3 = home3;
+}
+
+void saveHomeConfiguration() {
+  prefs.begin("robotarm", false);
+  prefs.putInt("h1", home1);
+  prefs.putInt("h2", home2);
+  prefs.putInt("h3", home3);
+  prefs.end();
+}
+
+void savePositionsToFlash() {
+  prefs.begin("robotarm", false);
+  prefs.putInt("count", posCount);
+  if (posCount > 0) {
+    prefs.putBytes("positions", positions, sizeof(Position) * posCount);
+  }
+  prefs.end();
+}
+
+void saveRuntimeParameters() {
+  prefs.begin("robotarm", false);
+  prefs.putBool("loop", loopPlayback);
+  prefs.putInt("speed", stepInterval);
+  prefs.end();
+}
+
+// Network transmissions data builders
+void broadcastTelemetry() {
+  String payload = "TELEMETRY:" + String((int)currentState) + ":" + String(s1) + "," + String(s2) + "," + String(s3) + ":" + String(currentPlayIndex);
+  ws.broadcastTXT(payload);
+}
+
+void broadcastConfig() {
+  String payload = "CONFIG:" + String(loopPlayback ? 1 : 0) + ":" + String(stepInterval) + ":" + String(posCount) + "|";
+  for (int i = 0; i < posCount; i++) {
+    payload += String(positions[i].a) + "," + String(positions[i].b) + "," + String(positions[i].c);
+    if (i < posCount - 1) payload += ";";
+  }
+  ws.broadcastTXT(payload);
+}
+
+// Websockets Packet Reciever and Components Router
+void onWsEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+  if (type == WStype_TEXT) {
+    String message = String((char*)payload);
+    
+    // 1. Direct Manual Override Signals
+    if (message.startsWith("L:")) {
+      if (currentState == STATE_STOPPED) {
+        int delimiter1 = message.indexOf(',');
+        int delimiter2 = message.lastIndexOf(',');
+        if (delimiter1 > 0 && delimiter2 > delimiter1) {
+          s1 = target1 = message.substring(2, delimiter1).toInt();
+          s2 = target2 = message.substring(delimiter1 + 1, delimiter2).toInt();
+          s3 = target3 = message.substring(delimiter2 + 1).toInt();
+          
+          servo1.write(s1);
+          servo2.write(s2);
+          servo3.write(s3);
+          broadcastTelemetry();
+        }
+      }
+    } 
+    // 2. State Executive Changes
+    else if (message == "GOHOME") {
+      target1 = home1;
+      target2 = home2;
+      target3 = home3;
+      currentState = STATE_HOMING;
+      broadcastTelemetry();
+    } 
+    else if (message == "SETHOME") {
+      home1 = s1;
+      home2 = s2;
+      home3 = s3;
+      saveHomeConfiguration();
+      broadcastTelemetry();
+    } 
+    else if (message == "PLAY") {
+      if (posCount > 0) {
+        currentState = STATE_PLAYING;
+        currentPlayIndex = 0;
+        isHolding = false;
+        target1 = positions[0].a;
+        target2 = positions[0].b;
+        target3 = positions[0].c;
+        broadcastTelemetry();
+      }
+    } 
+    else if (message == "STOP") {
+      currentState = STATE_STOPPED;
+      target1 = s1;
+      target2 = s2;
+      target3 = s3;
+      broadcastTelemetry();
+    } 
+    // 3. System Array Modifier Signals
+    else if (message == "SAVE") {
+      if (posCount < 100) {
+        positions[posCount++] = {s1, s2, s3};
+        savePositionsToFlash();
+        broadcastConfig();
+      }
+    } 
+    else if (message == "CLEAR") {
+      posCount = 0;
+      savePositionsToFlash();
+      broadcastConfig();
+    } 
+    else if (message.startsWith("DEL:")) {
+      int index = message.substring(4).toInt();
+      if (index >= 0 && index < posCount) {
+        for (int i = index; i < posCount - 1; i++) {
+          positions[i] = positions[i + 1];
+        }
+        posCount--;
+        savePositionsToFlash();
+        broadcastConfig();
+      }
+    } 
+    else if (message.startsWith("MVUP:")) {
+      int index = message.substring(5).toInt();
+      if (index > 0 && index < posCount) {
+        Position temporal = positions[index];
+        positions[index] = positions[index - 1];
+        positions[index - 1] = temporal;
+        savePositionsToFlash();
+        broadcastConfig();
+      }
+    } 
+    else if (message.startsWith("MVDN:")) {
+      int index = message.substring(5).toInt();
+      if (index >= 0 && index < posCount - 1) {
+        Position temporal = positions[index];
+        positions[index] = positions[index + 1];
+        positions[index + 1] = temporal;
+        savePositionsToFlash();
+        broadcastConfig();
+      }
+    } 
+    // 4. Global Settings Modifications
+    else if (message.startsWith("SPD:")) {
+      stepInterval = message.substring(4).toInt();
+      saveRuntimeParameters();
+    } 
+    else if (message.startsWith("LOOP:")) {
+      loopPlayback = (message.substring(5) == "1");
+      saveRuntimeParameters();
+    }
+    // 5. Explicit Synchronization Requests
+    else if (message == "SYNC") {
+      broadcastTelemetry();
+      broadcastConfig();
+    }
+  }
+}
+
+// Non blocking Robot Physical State Machine Driver
+void runAsynchronousStateMachine() {
+  unsigned long currentMillis = millis();
+  
+  if (currentState == STATE_STOPPED) return;
+  
+  // Configuration A: Homing Vector Execution Loop
+  if (currentState == STATE_HOMING) {
+    if (currentMillis - lastStepTime >= stepInterval) {
+      lastStepTime = currentMillis;
+      bool executionActive = false;
+      
+      if (s1 < target1) { s1++; executionActive = true; } else if (s1 > target1) { s1--; executionActive = true; }
+      if (s2 < target2) { s2++; executionActive = true; } else if (s2 > target2) { s2--; executionActive = true; }
+      if (s3 < target3) { s3++; executionActive = true; } else if (s3 > target3) { s3--; executionActive = true; }
+      
+      if (executionActive) {
+        servo1.write(s1);
+        servo2.write(s2);
+        servo3.write(s3);
+        broadcastTelemetry();
+      } else {
+        currentState = STATE_STOPPED;
+        broadcastTelemetry();
+      }
+    }
+  } 
+  // Configuration B: Array Playback Engine
+  else if (currentState == STATE_PLAYING) {
+    if (isHolding) {
+      if (currentMillis - lastHoldTime >= holdDuration) {
+        isHolding = false;
+        currentPlayIndex++;
+        
+        if (currentPlayIndex >= posCount) {
+          if (loopPlayback) {
+            currentPlayIndex = 0;
+          } else {
+            currentState = STATE_STOPPED;
+            broadcastTelemetry();
+            return;
+          }
+        }
+        target1 = positions[currentPlayIndex].a;
+        target2 = positions[currentPlayIndex].b;
+        target3 = positions[currentPlayIndex].c;
+        broadcastTelemetry();
+      }
+    } else {
+      if (currentMillis - lastStepTime >= stepInterval) {
+        lastStepTime = currentMillis;
+        bool executionActive = false;
+        
+        if (s1 < target1) { s1++; executionActive = true; } else if (s1 > target1) { s1--; executionActive = true; }
+        if (s2 < target2) { s2++; executionActive = true; } else if (s2 > target2) { s2--; executionActive = true; }
+        if (s3 < target3) { s3++; executionActive = true; } else if (s3 > target3) { s3--; executionActive = true; }
+        
+        if (executionActive) {
+          servo1.write(s1);
+          servo2.write(s2);
+          servo3.write(s3);
+          broadcastTelemetry();
+        } else {
+          isHolding = true;
+          lastHoldTime = currentMillis;
+        }
+      }
+    }
+  }
+}
+
+// System Setup and Interface Initialization
+void setup() {
+  Serial.begin(115200);
+
+  // Initialize Actuators
+  servo1.attach(PIN_S1);
+  servo2.attach(PIN_S2);
+  servo3.attach(PIN_S3, 544, 2000);
+
+  // Hydrate persistent settings maps
+  loadSettings();
+
+  // Seed initialization vectors
+  servo1.write(s1);
+  servo2.write(s2);
+  servo3.write(s3);
+
+  // Configure Wireless Access Point Environment
+  WiFi.softAP(ssid, password);
+  Serial.print("Access Point Created. SSID: ");
+  Serial.println(ssid);
+
+  // Configure REST Handlers
+  server.on("/", []() {
+    server.send(200, "text/html", webpage);
+  });
+  server.begin();
+
+  // Boot WebSockets Socket Layer
+  ws.begin();
+  ws.onEvent(onWsEvent);
+
+  Serial.println("Automation Web Server Online.");
+  Serial.println("Target IP Target Address: http://192.168.4.1");
+}
+
+// Execution Loop
+void loop() {
+  server.handleClient();
+  ws.loop();
+  runAsynchronousStateMachine();
+}
